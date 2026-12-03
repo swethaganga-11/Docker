@@ -1,0 +1,161 @@
+pipeline {
+    agent any
+
+    tools {
+        maven 'maven-3.10.2'
+    }
+
+    environment {
+        IMAGE_NAME = "swethadevagani/webapp"
+        IMAGE_TAG  = "9.1"
+
+        NEXUS_URL = "http://<NEXUS_SERVER>:8081"
+        NEXUS_REPO = "maven-releases"
+
+        SLACK_CHANNEL = "#jenkins-notifications"
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                git branch: 'master',
+                    url: 'https://github.com/SwethaDevagani/maven-webapplication-project-kkfunda.git'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh 'mvn clean package'
+            }
+        }
+
+        stage('SonarQube') {
+            steps {
+                withSonarQubeEnv('sonar') {
+                    sh """
+                    mvn sonar:sonar \
+                    -Dsonar.projectKey=maven-webapp \
+                    -Dsonar.projectName=Maven-webapp
+                    """
+                }
+            }
+        }
+
+        stage('Upload Artifact to Nexus') {
+            steps {
+                nexusArtifactUploader(
+                    nexusVersion: 'nexus3',
+                    protocol: 'http',
+                    nexusUrl: '<NEXUS_SERVER>:8081',
+                    repository: 'maven-releases',
+                    credentialsId: 'nexus-creds',
+                    groupId: 'com.swetha',
+                    version: '1.0',
+                    artifacts: [
+                        [
+                            artifactId: 'webapp',
+                            classifier: '',
+                            file: 'target/*.war',
+                            type: 'war'
+                        ]
+                    ]
+                )
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    withDockerRegistry(credentialsId: 'docker') {
+                        sh """
+                        docker build -t ${IMAGE_NAME}:${IMAGE_TAG} .
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Push Docker Image') {
+            steps {
+                script {
+                    withDockerRegistry(credentialsId: 'docker') {
+                        sh """
+                        docker push ${IMAGE_NAME}:${IMAGE_TAG}
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to CD Server') {
+            steps {
+                sshagent(['cd-ssh']) {
+                    sh """
+ssh -o StrictHostKeyChecking=no ubuntu@65.0.105.118 << EOF
+
+docker pull ${IMAGE_NAME}:${IMAGE_TAG}
+
+docker stop webone || true
+docker rm webone || true
+
+docker run -d \
+--name webone \
+-p 8080:8080 \
+--restart unless-stopped \
+${IMAGE_NAME}:${IMAGE_TAG}
+
+docker ps
+
+EOF
+"""
+                }
+            }
+        }
+    }
+
+    post {
+
+        success {
+            slackSend(
+                channel: "${SLACK_CHANNEL}",
+                color: 'good',
+                message: """
+✅ SUCCESS
+
+Job: ${env.JOB_NAME}
+Build: #${env.BUILD_NUMBER}
+URL: ${env.BUILD_URL}
+"""
+            )
+        }
+
+        failure {
+            slackSend(
+                channel: "${SLACK_CHANNEL}",
+                color: 'danger',
+                message: """
+❌ FAILURE
+
+Job: ${env.JOB_NAME}
+Build: #${env.BUILD_NUMBER}
+URL: ${env.BUILD_URL}
+"""
+            )
+        }
+
+        unstable {
+            slackSend(
+                channel: "${SLACK_CHANNEL}",
+                color: 'warning',
+                message: """
+⚠️ UNSTABLE
+
+Job: ${env.JOB_NAME}
+Build: #${env.BUILD_NUMBER}
+URL: ${env.BUILD_URL}
+"""
+            )
+        }
+    }
+}
